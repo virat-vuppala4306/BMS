@@ -2,9 +2,12 @@
 """
 BookMyShow multi-movie, multi-date alert.
 
-Reads watchlist.json, checks each movie/date page, and sends a push
-notification (via ntfy.sh) when your theatre (and format) shows up.
-Remembers what it already alerted in state.json so you only get pinged once.
+Reads watchlist.json and, for every movie/date, looks at the shows listed for
+your theatre (optionally only those whose label contains your format, e.g.
+"pcx screen"). You get a push notification (ntfy.sh) when:
+  - a NEW show appears, or
+  - a show that was greyed out / unavailable becomes available.
+What it has already seen is remembered in state.json.
 
     python bms_alert.py --topic YOUR_TOPIC --test     # test the phone alert
     python bms_alert.py --topic YOUR_TOPIC            # one pass (GitHub Actions / cron)
@@ -27,6 +30,60 @@ UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
 HERE = Path(__file__).parent
 WATCH_FILE = HERE / "watchlist.json"
 STATE_FILE = HERE / "state.json"
+
+# Runs inside the page. Finds the theatre's block, then every show-time card in
+# it, and reports each card's time, label, and whether it looks available
+# (available cards have a coloured left bar, greyed-out ones have a grey bar).
+EXTRACT_JS = r"""
+([theatre, fmt]) => {
+  const timeRe = /^\d{1,2}:\d{2}\s?(AM|PM)$/i;
+  const low = s => (s || "").toLowerCase();
+  const all = Array.from(document.querySelectorAll("body *"));
+  const leavesIn = root => Array.from(root.querySelectorAll("*")).filter(
+    e => e.children.length === 0 && timeRe.test((e.textContent || "").trim()));
+
+  // deepest elements whose text mentions the theatre
+  const heads = all.filter(e => low(e.textContent).includes(theatre) &&
+    low(e.textContent).length < 120 &&
+    Array.from(e.children).every(c => !low(c.textContent).includes(theatre)));
+
+  const blocks = new Set();
+  for (const h of heads) {
+    let b = h;
+    while (b && b !== document.body && leavesIn(b).length === 0) b = b.parentElement;
+    if (b && b !== document.body) blocks.add(b);
+  }
+
+  const out = [], seen = new Set();
+  for (const b of blocks) {
+    for (const el of leavesIn(b)) {
+      let card = el, found = false;
+      for (let i = 0; i < 5 && card; i++, card = card.parentElement) {
+        if (parseFloat(getComputedStyle(card).borderLeftWidth) >= 2) { found = true; break; }
+      }
+      if (!found) card = el.parentElement;
+      const time = el.textContent.trim().toUpperCase().replace(/\s+/g, " ");
+      const label = (card.innerText || "").replace(el.textContent.trim(), " ")
+        .replace(/\s+/g, " ").trim();
+      if (fmt && !low(label).includes(fmt)) continue;
+
+      let available = true;
+      if (found) {
+        const m = getComputedStyle(card).borderLeftColor.match(/\d+/g);
+        if (m) {
+          const [r, g, bl] = m.map(Number);
+          available = (Math.max(r, g, bl) - Math.min(r, g, bl)) > 60;
+        }
+      }
+      const k = time + "|" + label;
+      if (seen.has(k)) continue;
+      seen.add(k);
+      out.push({ time, label, available });
+    }
+  }
+  return out;
+}
+"""
 
 
 def load_json(path, default):
@@ -55,8 +112,8 @@ def build_url(m, d):
             f"?etCodes=*&language={lang}&refEventCode={code}")
 
 
-def fetch_text(page, url):
-    """Returns (status, lowercase page text). status: OK, BLOCKED, ERROR."""
+def fetch_shows(page, url, theatre, fmt):
+    """Returns (status, shows, note). status: OK, BLOCKED, ERROR."""
     try:
         page.goto(url, wait_until="domcontentloaded", timeout=45000)
         try:
@@ -64,11 +121,17 @@ def fetch_text(page, url):
         except Exception:
             pass
         text = page.inner_text("body").lower()
+        if any(s in text for s in ("access denied", "verify you are human", "captcha")):
+            return "BLOCKED", [], "bot check"
+        shows = page.evaluate(EXTRACT_JS, [theatre, fmt])
     except Exception as e:
-        return "ERROR", str(e)[:120]
-    if any(s in text for s in ("access denied", "verify you are human", "captcha")):
-        return "BLOCKED", "bot check"
-    return "OK", text
+        return "ERROR", [], str(e)[:120]
+
+    if not shows and theatre in text and (not fmt or fmt in text):
+        # Couldn't read individual cards, but the keywords are on the page
+        shows = [{"time": "?", "label": f"{fmt or theatre} (shows detected on page)",
+                  "available": True}]
+    return "OK", shows, ""
 
 
 def run_pass(topic, page, watches, state):
@@ -78,7 +141,7 @@ def run_pass(topic, page, watches, state):
 
     for m in watches:
         theatre = m.get("theatre", "prasads").lower()
-        fmt = m.get("format", "pcx").lower()
+        fmt = m.get("format", "").lower()
         for d in m.get("dates", []):
             try:
                 day = datetime.strptime(d, "%Y%m%d").date()
@@ -90,31 +153,36 @@ def run_pass(topic, page, watches, state):
 
             url = build_url(m, d)
             key = f"{m['event_code']}:{d}"
-            status, text = fetch_text(page, url)
+            status, shows, note = fetch_shows(page, url, theatre, fmt)
             stamp = datetime.now().strftime("%H:%M:%S")
 
             if status != "OK":
                 bad += 1
-                print(f"[{stamp}] {m['name']} {d}: {status} ({text})")
+                print(f"[{stamp}] {m['name']} {d}: {status} ({note})")
             else:
                 ok += 1
-                st = state.setdefault(key, {})
-                has_t = theatre in text
-                has_f = bool(fmt) and fmt in text
-                pretty = day.strftime("%a %d %b")
-                print(f"[{stamp}] {m['name']} {d}: theatre={has_t} format={has_f}")
+                known = state.setdefault(key, {}).setdefault("shows", {})
+                print(f"[{stamp}] {m['name']} {d}: {len(shows)} matching show(s)")
+                new_lines, any_available = [], False
 
-                if has_t and not st.get("theatre"):
-                    st["theatre"] = True
-                    st["format"] = has_f
-                    extra = (f" and {fmt.upper()} is showing" if has_f else
-                             f". {fmt.upper()} not seen yet, check the screens" if fmt else "")
-                    notify(topic, f"TICKETS OPEN: {m['name']}",
-                           f"{pretty}: {theatre.title()} is listed{extra}. Book now!", url)
-                elif has_t and has_f and not st.get("format"):
-                    st["format"] = True
-                    notify(topic, f"{fmt.upper()} NOW LISTED: {m['name']}",
-                           f"{pretty}: {fmt.upper()} shows just appeared at {theatre.title()}.", url)
+                for s in shows:
+                    sk = f"{s['time']} | {s['label']}"
+                    cur = "available" if s["available"] else "unavailable"
+                    prev = known.get(sk)
+                    print(f"      {sk} -> {cur}")
+                    if prev is None:
+                        new_lines.append(f"NEW {s['time']} {s['label']} ({cur})")
+                        any_available |= s["available"]
+                    elif prev == "unavailable" and cur == "available":
+                        new_lines.append(f"NOW AVAILABLE {s['time']} {s['label']}")
+                        any_available = True
+                    known[sk] = cur
+
+                if new_lines:
+                    pretty = day.strftime("%a %d %b")
+                    notify(topic, f"SHOWS: {m['name']}",
+                           f"{pretty} at {theatre.title()}:\n" + "\n".join(new_lines),
+                           url, urgent=any_available)
 
             time.sleep(random.uniform(4, 8))  # be gentle between pages
 
