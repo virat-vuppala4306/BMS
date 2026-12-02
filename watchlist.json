@@ -6,7 +6,23 @@
     "city": "hyderabad",
     "language": "english",
     "theatre": "prasads",
-    "format": "pcx",
-    "dates": ["20261220"]
+    "format": "pcx screen",
+    "dates": [
+      "20261220",
+      "20261221"
+    ]
+  },
+  {
+    "name": "Dune: Part Three",
+    "slug": "dune-part-three",
+    "event_code": "ET00526402",
+    "city": "hyderabad",
+    "language": "english",
+    "theatre": "prasads",
+    "format": "pcx screen",
+    "dates": [
+      "20261220",
+      "20261221"
+    ]
   }
 ]
