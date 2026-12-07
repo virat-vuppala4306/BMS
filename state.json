@@ -1,6 +1,9 @@
 {
   "ET00526320:20261220": {
-    "shows": {}
+    "shows": {
+      "08:00 AM | PCX Screen": "unavailable",
+      "11:30 AM | PCX HDR by BARCO": "unavailable"
+    }
   },
   "ET00526320:20261221": {
     "shows": {}
