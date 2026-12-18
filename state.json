@@ -1,8 +1,12 @@
 {
   "ET00526320:20261220": {
     "shows": {
+      "02:15 PM | PCX Screen": "unavailable",
+      "05:25 PM | PCX HDR by BARCO": "available",
       "08:00 AM | PCX Screen": "unavailable",
-      "11:30 AM | PCX HDR by BARCO": "unavailable"
+      "08:30 PM | PCX Screen": "available",
+      "11:30 AM | PCX HDR by BARCO": "unavailable",
+      "11:30 PM | PCX HDR by BARCO": "available"
     }
   },
   "ET00526320:20261221": {
